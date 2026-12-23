@@ -1,0 +1,5 @@
+scrapy
+scrapy-playwright
+brotli
+requests
+playwright==1.58.0

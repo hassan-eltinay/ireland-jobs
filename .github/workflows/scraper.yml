@@ -1,0 +1,120 @@
+name: UK Jobs Bot
+
+on:
+  schedule:
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+
+# Allow the bot to push seen_jobs.json back to the repository.
+permissions:
+  contents: write
+
+concurrency:
+  group: uk-jobs-scraper
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Check TARGET_URLS are configured
+      working-directory: ./uk_jobs_notifications/uk_jobs
+      run: |
+        python - <<'PY'
+        import ast
+        import pathlib
+        import sys
+        from urllib.parse import urlparse
+
+        source = pathlib.Path("uk_jobs/spiders/uk_jobs.py").read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(source)
+        except SyntaxError as exc:
+            print(f"Could not parse uk_jobs.py: {exc}")
+            sys.exit(1)
+
+        urls = None
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "TARGET_URLS":
+                    try:
+                        urls = ast.literal_eval(node.value)
+                    except (ValueError, TypeError) as exc:
+                        print(f"TARGET_URLS must be a literal list of URLs: {exc}")
+                        sys.exit(1)
+
+        if not isinstance(urls, list) or not urls:
+            print(
+                "TARGET_URLS is empty. Add your job-listing page URLs to the "
+                "TARGET_URLS list at the top of uk_jobs/spiders/uk_jobs.py."
+            )
+            sys.exit(1)
+
+        for index, url in enumerate(urls, start=1):
+            parsed = urlparse(url.strip()) if isinstance(url, str) else None
+            if (
+                parsed is None
+                or parsed.scheme not in ("http", "https")
+                or not parsed.netloc
+            ):
+                print(
+                    f"TARGET_URLS entry {index} is empty or invalid. Paste the full "
+                    "http(s) job-listing URL at the top of uk_jobs/spiders/uk_jobs.py."
+                )
+                sys.exit(1)
+
+        print(f"TARGET_URLS is configured with {len(urls)} URL(s).")
+        PY
+
+    - name: Cache Playwright Browser
+      id: cache-playwright
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ms-playwright
+        key: ${{ runner.os }}-uk-jobs-playwright-v1-${{ hashFiles('requirements.txt') }}
+
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Install Playwright Chromium
+      run: python -m playwright install --with-deps chromium
+
+    - name: Run Scraper and Notify
+      env:
+        TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        REDIRECTOR_URL: ${{ secrets.REDIRECTOR_URL }}
+        REDIRECTOR_SECRET: ${{ secrets.REDIRECTOR_SECRET }}
+      working-directory: ./uk_jobs_notifications/uk_jobs
+      run: |
+        # 1. Run the UK Jobs scraper
+        python -m scrapy crawl uk_jobs -O results.json
+
+        # 2. Send new jobs to Telegram
+        python send_telegram.py
+
+    - name: Save Seen Jobs to Repo
+      working-directory: ./uk_jobs_notifications/uk_jobs
+      run: |
+        git config --global user.name "GitHub Action Bot"
+        git config --global user.email "actions@github.com"
+        if [ -f seen_jobs.json ]; then
+          git add seen_jobs.json
+          git commit -m "Update seen_jobs database [skip ci]" || echo "No changes to commit"
+          git push
+        fi
